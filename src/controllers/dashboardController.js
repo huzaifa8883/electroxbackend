@@ -93,7 +93,12 @@ exports.getRevenueGraph = async (req, res) => {
 exports.getInventoryValue = async (req, res) => {
   try {
     const { rows } = await pool.query(`
-      SELECT COALESCE(NULLIF(TRIM(category), ''), 'Uncategorized') AS category,
+      SELECT CASE
+               WHEN LOWER(TRIM(SPLIT_PART(category, '>', 1))) IN ('chargers', 'battery chargers', 'laptop chargers', 'mobile chargers', 'wireless chargers') THEN 'Chargers'
+               WHEN LOWER(TRIM(SPLIT_PART(category, '>', 1))) IN ('cables', 'ac cables', 'dc cables', 'power cables', 'mobile cables', 'display cables', 'network cables', 'usb cables', 'connectors') THEN 'Cables'
+               WHEN LOWER(TRIM(SPLIT_PART(category, '>', 1))) IN ('sensor', 'sensors') THEN 'Sensors'
+               ELSE COALESCE(NULLIF(TRIM(SPLIT_PART(category, '>', 1)), ''), 'Uncategorized')
+             END AS category,
              COUNT(*)::int AS product_count,
              COALESCE(SUM(stock), 0)::bigint AS units,
              COALESCE(SUM(stock * cost_price), 0) AS purchase_value,
