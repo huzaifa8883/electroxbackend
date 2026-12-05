@@ -95,7 +95,7 @@ exports.getInventoryValue = async (req, res) => {
     const { rows } = await pool.query(`
       SELECT CASE
                WHEN LOWER(TRIM(SPLIT_PART(category, '>', 1))) IN ('chargers', 'battery chargers', 'laptop chargers', 'mobile chargers', 'wireless chargers') THEN 'Chargers'
-               WHEN LOWER(TRIM(SPLIT_PART(category, '>', 1))) IN ('cables', 'ac cables', 'dc cables', 'power cables', 'mobile cables', 'display cables', 'network cables', 'usb cables', 'connectors') THEN 'Cables'
+               WHEN LOWER(TRIM(SPLIT_PART(category, '>', 1))) IN ('cables', 'ac cables', 'dc cables', 'power cables', 'mobile cables', 'display cables', 'network cables', 'usb cables', 'connectors', 'others') THEN 'Cables'
                WHEN LOWER(TRIM(SPLIT_PART(category, '>', 1))) IN ('sensor', 'sensors') THEN 'Sensors'
                ELSE COALESCE(NULLIF(TRIM(SPLIT_PART(category, '>', 1)), ''), 'Uncategorized')
              END AS category,
