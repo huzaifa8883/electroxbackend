@@ -1,4 +1,6 @@
 const pool = require("../config/db");
+const reportDays = (req) => [7,14,30].includes(Number(req.query.days)) ? Number(req.query.days) : 0;
+
 
 // GET /api/dashboard/stats
 exports.getStats = async (req, res) => {
@@ -9,7 +11,7 @@ exports.getStats = async (req, res) => {
       pool.query(`SELECT COALESCE(SUM(total),0)::numeric AS total, COUNT(*)::int AS count
                   FROM sales WHERE date::date = CURRENT_DATE AND status = 'completed'`),
       pool.query(`SELECT COALESCE(SUM(total),0)::numeric AS total, COALESCE(SUM(profit),0)::numeric AS profit
-                  FROM sales WHERE status = 'completed'`),
+                  FROM sales WHERE status = 'completed' AND ($1::int = 0 OR date >= CURRENT_DATE - ($1::int - 1))`, [reportDays(req)]),
     ]);
 
     res.json({
@@ -35,10 +37,12 @@ exports.getTopSellers = async (req, res) => {
               SUM(si.line_total)::numeric AS revenue
        FROM sale_items si
        JOIN products p ON p.id = si.product_id
+       JOIN sales s ON s.id = si.sale_id
+       WHERE s.status = 'completed' AND ($2::int = 0 OR s.date >= CURRENT_DATE - ($2::int - 1))
        GROUP BY p.id
        ORDER BY units_sold DESC
        LIMIT $1`,
-      [limit]
+      [limit, reportDays(req)]
     );
     res.json(rows);
   } catch (err) {
@@ -66,13 +70,13 @@ exports.getLowStock = async (req, res) => {
 // GET /api/dashboard/revenue-graph?days=14
 exports.getRevenueGraph = async (req, res) => {
   try {
-    const days = parseInt(req.query.days) || 14;
+    const days = req.query.days === undefined ? 14 : reportDays(req);
     const { rows } = await pool.query(
       `SELECT date_trunc('day', date)::date AS day,
               COALESCE(SUM(total),0)::numeric AS revenue,
               COALESCE(SUM(profit),0)::numeric AS profit
        FROM sales
-       WHERE date >= CURRENT_DATE - $1::int
+       WHERE ($1::int = 0 OR date >= CURRENT_DATE - ($1::int - 1))
          AND status = 'completed'
        GROUP BY day
        ORDER BY day ASC`,
@@ -96,12 +100,14 @@ exports.getInventoryValue = async (req, res) => {
              COALESCE(SUM(stock * selling_price), 0) AS sale_value,
              COALESCE(SUM(stock * (selling_price - cost_price)), 0) AS potential_profit
       FROM products
+      WHERE ($1::int = 0 OR created_at >= CURRENT_DATE - ($1::int - 1))
       GROUP BY 1
       ORDER BY purchase_value DESC, category ASC
-    `);
+    `, [reportDays(req)]);
     res.json(rows);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Failed to fetch inventory valuation" });
   }
 };
+
