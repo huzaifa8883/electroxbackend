@@ -26,6 +26,9 @@ router.get("/dashboard/top-sellers", requirePermission("dashboard", "view"), das
 router.get("/dashboard/low-stock", requirePermission("dashboard", "view"), dashboard.getLowStock);
 router.get("/dashboard/revenue-graph", requirePermission("dashboard", "view"), dashboard.getRevenueGraph);
 
+// Reports
+router.get("/reports/inventory-value", requirePermission("reports", "view"), dashboard.getInventoryValue);
+
 // Suppliers
 router.get("/suppliers", requirePermission("suppliers", "view"), misc.getSuppliers);
 router.post("/suppliers", requirePermission("suppliers", "create"), misc.createSupplier);
