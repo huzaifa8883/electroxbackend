@@ -84,3 +84,24 @@ exports.getRevenueGraph = async (req, res) => {
     res.status(500).json({ error: "Failed to fetch revenue graph" });
   }
 };
+
+// GET /api/reports/inventory-value — current stock, not historical sales.
+exports.getInventoryValue = async (req, res) => {
+  try {
+    const { rows } = await pool.query(`
+      SELECT COALESCE(NULLIF(TRIM(category), ''), 'Uncategorized') AS category,
+             COUNT(*)::int AS product_count,
+             COALESCE(SUM(stock), 0)::bigint AS units,
+             COALESCE(SUM(stock * cost_price), 0) AS purchase_value,
+             COALESCE(SUM(stock * selling_price), 0) AS sale_value,
+             COALESCE(SUM(stock * (selling_price - cost_price)), 0) AS potential_profit
+      FROM products
+      GROUP BY 1
+      ORDER BY purchase_value DESC, category ASC
+    `);
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Failed to fetch inventory valuation" });
+  }
+};
