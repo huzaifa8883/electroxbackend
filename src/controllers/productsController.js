@@ -299,6 +299,17 @@ exports.updateProduct = async (req, res) => {
 
     const updates = [];
     const values = [];
+    if (body.sku !== undefined) {
+      if (typeof body.sku !== "string" || !body.sku.trim()) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "SKU is required" });
+      }
+      body.sku = body.sku.trim();
+      if (body.sku !== current.sku) {
+        values.push(current.sku);
+        updates.push(`sku_sync_history = array_append(COALESCE(sku_sync_history, '{}'::text[]), $${values.length}::text)`);
+      }
+    }
 
     fields.forEach((f) => {
       if (body[f] !== undefined) {
@@ -362,7 +373,7 @@ exports.updateProduct = async (req, res) => {
     setImmediate(async () => {
       try {
         const w = await syncProductToWoo({ ...product, _allowCreate: false });
-        console.log("[updateProduct] website sync OK", product.sku, w?.id);
+        console.log("[updateProduct] website sync finished", product.sku, w?.id);
 
         const { rows: fresh } = await pool.query(
           `SELECT * FROM products WHERE id = $1`,
@@ -561,3 +572,4 @@ exports.deleteProduct = async (req, res) => {
     client.release();
   }
 };
+
