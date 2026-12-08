@@ -189,6 +189,7 @@ async function buildPayload(client, product, { includeImages = true } = {}) {
   const shortDesc = (product.short_description || product.meta_description || "").trim();
 
   const meta_data = [
+    { key: "electrox_inventory_product_id", value: String(product.id) },
     { key: "_cost_price", value: String(product.cost_price ?? "0") },
     { key: "cost_price", value: String(product.cost_price ?? "0") },
     { key: "_inventory_box", value: boxNumber || "" },
@@ -239,156 +240,131 @@ function isImageUploadError(err) {
   );
 }
 
-async function putOrCreate(client, product, payload, label, existingId) {
-  let result = null;
-  let id = existingId ? Number(existingId) : null;
+// One independent immutable WooCommerce ID per store. Never use Electrox IDs on VoltBank.
+const STORE_COLUMNS = { Electrox: "woo_product_id", VoltBank: "voltbank_product_id" };
+const marker = (p) => String((p.meta_data || []).find(m => m.key === "electrox_inventory_product_id")?.value || "");
+const nameKey = (name) => String(name || "").trim().replace(/\s+/g, " ").toLowerCase();
+const skuKey = (sku) => String(sku || "").trim().toLowerCase();
 
+async function exactSku(client, sku) {
+  if (!sku) return null;
+  const { data } = await client.get("/products", { params: { sku, per_page: 100, status: "any" } });
+  const matches = data.filter(p => skuKey(p.sku) === skuKey(sku));
+  if (matches.length > 1) throw new Error(`Ambiguous website SKU ${sku}`);
+  return matches[0] || null;
+}
+
+async function validateLink(product, remote, column) {
+  if (marker(remote) && marker(remote) !== String(product.id)) {
+    throw new Error(`Website product ${remote.id} belongs to another inventory product`);
+  }
+  const { rows } = await pool.query(`SELECT id FROM products WHERE ${column} = $1 AND id <> $2`, [remote.id, product.id]);
+  if (rows.length) throw new Error(`Website product ${remote.id} already linked to another inventory product`);
+}
+
+async function resolveRemote(client, product, label) {
+  const column = STORE_COLUMNS[label];
+  const id = product[column];
+  const desired = await exactSku(client, product.sku);
+  let remote = null;
   if (id) {
-    try {
-      const { data } = await client.put(`/products/${id}`, payload);
-      result = data;
-      console.log(`[WooSync:${label}] 🔄 Updated by id=${id} sku=${product.sku}`);
-    } catch (e) {
-      if (e.response?.status === 404) {
-        id = null;
-      } else {
-        throw e;
+    // A stale ID is not permission to create a new product or relink a different one.
+    const { data } = await client.get(`/products/${id}`);
+    remote = data;
+  } else {
+    const previous = [...new Set(product.sku_sync_history || [])].filter(s => skuKey(s) && skuKey(s) !== skuKey(product.sku));
+    for (const oldSku of previous) {
+      const { rows } = await pool.query("SELECT id FROM products WHERE LOWER(TRIM(sku)) = $1 AND id <> $2", [skuKey(oldSku), product.id]);
+      if (rows.length) continue; // old SKU has been reused; do not steal another product
+      const old = await exactSku(client, oldSku);
+      if (old && remote && old.id !== remote.id) throw new Error("Multiple historical SKU matches; manual review required");
+      if (old) remote = old;
+    }
+    if (!remote && desired) {
+      if (marker(desired) !== String(product.id) && nameKey(desired.name) !== nameKey(product.name)) {
+        throw new Error(`Unlinked website SKU ${product.sku} has a different product name; reconcile first`);
       }
+      remote = desired;
     }
   }
+  if (remote && desired && Number(remote.id) !== Number(desired.id)) {
+    throw new Error(`SKU ${product.sku} already exists on different website product ${desired.id}; review duplicate`);
+  }
+  if (remote) await validateLink(product, remote, column);
+  return remote;
+}
 
-  if (!result && product.sku) {
-    const { data: found } = await client.get("/products", {
-      params: { sku: product.sku, per_page: 5 },
-    });
-    const match = Array.isArray(found)
-      ? found.find((p) => String(p.sku || "").trim() === String(product.sku).trim())
-      : null;
-    if (match) {
-      const { data } = await client.put(`/products/${match.id}`, payload);
-      result = data;
-      console.log(`[WooSync:${label}] 🔄 Updated by SKU id=${match.id} sku=${product.sku}`);
+async function saveLink(product, label, id) {
+  await pool.query(`UPDATE products SET ${STORE_COLUMNS[label]} = $1 WHERE id = $2`, [id, product.id]);
+}
+
+async function syncToClient(client, product, label, allowCreate) {
+  const remote = await resolveRemote(client, product, label);
+  if (!remote && (!allowCreate || (product.sku_sync_history || []).length)) {
+    throw new Error("No safe existing product match; run SKU reconciliation before retrying");
+  }
+  if (remote) {
+    // Save the link BEFORE the write so inbound webhook events cannot recreate the old SKU.
+    await saveLink(product, label, remote.id);
+    if (String(remote.sku || "") !== String(product.sku)) {
+      const { data } = await client.put(`/products/${remote.id}`, {
+        sku: product.sku,
+        meta_data: [{ key: "electrox_inventory_product_id", value: String(product.id) }],
+      });
+      if (String(data.sku) !== String(product.sku)) throw new Error("WooCommerce did not save the requested SKU");
+      console.log(`[WooSync:${label}] SKU updated on id=${remote.id}: ${remote.sku} -> ${product.sku}`);
     }
   }
-
-  if (!result) {
-    const { data } = await client.post("/products", payload);
-    result = data;
-    console.log(`[WooSync:${label}] ✅ Created id=${data.id} sku=${product.sku}`);
+  // Existing non-SKU product sync is retained. SKU changes above are not blocked by image/SEO errors.
+  let payload = await buildPayload(client, product, { includeImages: true });
+  const write = async () => remote
+    ? client.put(`/products/${remote.id}`, payload)
+    : client.post("/products", payload);
+  let result;
+  try {
+    ({ data: result } = await write());
+  } catch (err) {
+    if (!isImageUploadError(err) || !payload.images?.length) throw err;
+    delete payload.images;
+    ({ data: result } = await write());
   }
-
+  if (!result?.id || String(result.sku) !== String(product.sku)) throw new Error("WooCommerce response did not confirm SKU");
+  await saveLink(product, label, result.id);
   return result;
 }
 
-/**
- * Sync one product to one Woo client.
- * If images fail → retry once without images so product still lands.
- */
-async function syncToClient(client, product, label, opts = {}) {
-  const { saveWooId = false, allowCreate = true, existingId = null } = opts;
-
-  let payload = await buildPayload(client, product, { includeImages: true });
-  if (!allowCreate && !existingId && !product.sku) {
-    return null;
-  }
-
-  try {
-    // If create not allowed and no existing, only update path
-    if (!allowCreate) {
-      // putOrCreate will still create — gate here
-      let probeId = existingId ? Number(existingId) : null;
-      if (!probeId && product.sku) {
-        const { data: found } = await client.get("/products", {
-          params: { sku: product.sku, per_page: 5 },
-        });
-        const match = Array.isArray(found)
-          ? found.find((p) => String(p.sku || "").trim() === String(product.sku).trim())
-          : null;
-        if (match) probeId = match.id;
-      }
-      if (!probeId) {
-        console.warn(`[WooSync:${label}] No product for sku=${product.sku} — skip create`);
-        return null;
-      }
-    }
-
-    let result;
-    try {
-      result = await putOrCreate(client, product, payload, label, existingId);
-    } catch (err) {
-      if (isImageUploadError(err) && payload.images && payload.images.length) {
-        console.warn(
-          `[WooSync:${label}] image failed for ${product.sku} — retry WITHOUT images`
-        );
-        payload = await buildPayload(client, product, { includeImages: false });
-        result = await putOrCreate(client, product, payload, label, existingId);
-        console.log(`[WooSync:${label}] ✅ Saved without images sku=${product.sku}`);
-      } else {
-        throw err;
-      }
-    }
-
-    if (saveWooId && result?.id && product.id) {
+// Serialize syncs for the same inventory product in this Node process, re-reading current SKU/IDs.
+const pending = new Map();
+function syncProductToWoo(product) {
+  const key = String(product.id);
+  const previous = pending.get(key) || Promise.resolve();
+  const job = previous.catch(() => {}).then(async () => {
+    const { rows } = await pool.query("SELECT * FROM products WHERE id = $1", [product.id]);
+    if (!rows.length) return null;
+    const current = rows[0];
+    if (current.sync_to_website === false) return null;
+    const allowCreate = product._allowCreate !== false;
+    let primaryResult = null;
+    const errors = [];
+    await Promise.all([["Electrox", wcClient()], ["VoltBank", vbClient()]].map(async ([label, client]) => {
+      if (label === "VoltBank" && !current.voltbank_product_id && !isVoltBankCategory(current.category)) return;
       try {
-        await pool.query(`UPDATE products SET woo_product_id = $1 WHERE id = $2`, [
-          result.id,
-          product.id,
-        ]);
-      } catch (e) {
-        console.warn(`[WooSync:${label}] could not save woo_product_id:`, e.message);
+        if (!client) throw new Error("WooCommerce credentials missing");
+        const result = await syncToClient(client, current, label, allowCreate);
+        if (label === "Electrox") primaryResult = result;
+      } catch (err) {
+        const message = err.response?.data?.message || err.message;
+        console.error(`[WooSync:${label}] ${current.sku}: ${message}`);
+        errors.push(`${label}: ${message}`);
       }
-    }
-
-    return result;
-  } catch (err) {
-    const detail = err.response?.data || err.message;
-    console.error(`[WooSync:${label}] ❌ Failed for sku=`, product.sku, detail);
-    throw new Error(typeof detail === "object" ? JSON.stringify(detail) : String(detail));
-  }
+    }));
+    if (errors.length) throw new Error(errors.join("; "));
+    return primaryResult;
+  });
+  pending.set(key, job);
+  const clear = () => { if (pending.get(key) === job) pending.delete(key); };
+  job.then(clear, clear);
+  return job;
 }
 
-async function syncProductToWoo(product) {
-  const allowCreate = product._allowCreate !== false;
-  let primaryResult = null;
-
-  const primary = wcClient();
-  if (primary) {
-    try {
-      primaryResult = await syncToClient(primary, product, "Electrox", {
-        saveWooId: true,
-        allowCreate,
-        existingId: product.woo_product_id || null,
-      });
-    } catch (err) {
-      console.error("[WooSync:Electrox] ❌", product.sku, err.message);
-    }
-  } else {
-    console.warn("[WooSync] Electrox WC credentials missing – skip primary");
-  }
-
-  const vb = vbClient();
-  if (vb && isVoltBankCategory(product.category)) {
-    try {
-      await syncToClient(vb, product, "VoltBank", {
-        saveWooId: false,
-        allowCreate: true,
-        existingId: null,
-      });
-    } catch (err) {
-      console.error("[WooSync:VoltBank] ❌", product.sku, err.message);
-    }
-  } else if (vb && product.category) {
-    console.log(
-      `[WooSync:VoltBank] skip sku=${product.sku} category="${product.category}" (not energy)`
-    );
-  }
-
-  if (!primary && !vb) {
-    console.warn("[WooSync] WC credentials missing – skip");
-    return null;
-  }
-
-  return primaryResult;
-}
-
-module.exports = { syncProductToWoo, wcClient, vbClient, isVoltBankCategory };
+module.exports = { syncProductToWoo, wcClient, vbClient, isVoltBankCategory, marker, skuKey, validateLink, saveLink, resolveRemote };
