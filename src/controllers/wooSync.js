@@ -146,6 +146,19 @@ function isAllowedImageUrl(url) {
   return false;
 }
 
+// Same regular/sale pricing rules as the existing inventory sync.
+function pricePayload(product) {
+  const regular = Number(product.regular_price) || Number(product.selling_price) || 0;
+  const sale = Number(product.selling_price) || 0;
+  return { regular_price: String(regular), sale_price: sale > 0 && regular > 0 && sale < regular ? String(sale) : "" };
+}
+
+function samePrice(a, b) {
+  return String(a ?? "") === "" || String(b ?? "") === ""
+    ? String(a ?? "") === String(b ?? "")
+    : Number(a) === Number(b);
+}
+
 async function buildPayload(client, product, { includeImages = true } = {}) {
   const publicBase = (process.env.PUBLIC_API_URL || process.env.WEBSITE_URL || "").replace(
     /\/$/,
@@ -202,16 +215,11 @@ async function buildPayload(client, product, { includeImages = true } = {}) {
     { key: "_yoast_wpseo_focuskw_text_input", value: focus },
   ];
 
-  const regular = Number(product.regular_price) || Number(product.selling_price) || 0;
-  const sale = Number(product.selling_price) || 0;
-  const onSale = sale > 0 && regular > 0 && sale < regular;
-
   const payload = {
     name: product.name,
     sku: product.sku,
     type: "simple",
-    regular_price: String(regular),
-    sale_price: onSale ? String(sale) : "",
+    ...pricePayload(product),
     description: product.description || "",
     short_description: shortDesc,
     manage_stock: true,
@@ -306,7 +314,27 @@ async function syncToClient(client, product, label, allowCreate) {
   if (remote) {
     // Save the link BEFORE the write so inbound webhook events cannot recreate the old SKU.
     await saveLink(product, label, remote.id);
-    if (String(remote.sku || "") !== String(product.sku)) {
+    if (label === "VoltBank") {
+      // Save SKU and prices before any category, tag or image uploads.
+      // A failure in optional product details must not block the price update.
+      const prices = pricePayload(product);
+      const skuChanged = String(remote.sku || "") !== String(product.sku);
+      const priceChanged = !samePrice(remote.regular_price, prices.regular_price) ||
+        !samePrice(remote.sale_price, prices.sale_price);
+      if (skuChanged || priceChanged) {
+        const { data } = await client.put(`/products/${remote.id}`, {
+          sku: product.sku,
+          ...prices,
+          meta_data: [{ key: "electrox_inventory_product_id", value: String(product.id) }],
+        });
+        if (String(data.sku) !== String(product.sku) ||
+            !samePrice(data.regular_price, prices.regular_price) ||
+            !samePrice(data.sale_price, prices.sale_price)) {
+          throw new Error("WooCommerce did not confirm VoltBank SKU/prices");
+        }
+        console.log(`[WooSync:VoltBank] SKU/price confirmed id=${remote.id} sku=${product.sku} regular=${prices.regular_price} sale=${prices.sale_price || "none"}`);
+      }
+    } else if (String(remote.sku || "") !== String(product.sku)) {
       const { data } = await client.put(`/products/${remote.id}`, {
         sku: product.sku,
         meta_data: [{ key: "electrox_inventory_product_id", value: String(product.id) }],
@@ -347,11 +375,15 @@ function syncProductToWoo(product) {
     let primaryResult = null;
     const errors = [];
     await Promise.all([["Electrox", wcClient()], ["VoltBank", vbClient()]].map(async ([label, client]) => {
-      if (label === "VoltBank" && !current.voltbank_product_id && !isVoltBankCategory(current.category)) return;
+      if (label === "VoltBank" && !current.voltbank_product_id && !isVoltBankCategory(current.category)) {
+        console.log(`[WooSync:VoltBank] Skipped ${current.sku}: no VoltBank ID and category is not eligible (${current.category || "none"})`);
+        return;
+      }
       try {
         if (!client) throw new Error("WooCommerce credentials missing");
         const result = await syncToClient(client, current, label, allowCreate);
         if (label === "Electrox") primaryResult = result;
+        else console.log(`[WooSync:VoltBank] Full product sync completed id=${result.id} sku=${current.sku}`);
       } catch (err) {
         const message = err.response?.data?.message || err.message;
         console.error(`[WooSync:${label}] ${current.sku}: ${message}`);
