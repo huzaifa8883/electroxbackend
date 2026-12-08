@@ -234,7 +234,7 @@ async function syncToDatabase(wooProduct) {
       if (found.rows.length) {
         const { rows } = await pool.query(
           `UPDATE products SET
-             sku = $1, name = $2, category = $3, stock = $4,
+             sku = COALESCE(products.sku, $1), name = $2, category = $3, stock = $4,
              selling_price = $5, regular_price = $6,
              cost_price = CASE WHEN $7 > 0 THEN $7 ELSE cost_price END,
              image_url = COALESCE($8, image_url),
@@ -264,16 +264,19 @@ async function syncToDatabase(wooProduct) {
         return rows[0];
       }
     } catch (e) {
-      console.warn("[WooCommerce Webhook] update by woo_id:", e.message);
+      throw e;
     }
   }
 
   // UPDATE by SKU
   const bySku = await pool.query(
-    `SELECT id, facebook_post_id FROM products WHERE sku = $1 LIMIT 1`,
+    `SELECT id, facebook_post_id, woo_product_id FROM products WHERE sku = $1 LIMIT 1`,
     [sku]
   );
   if (bySku.rows.length) {
+    if (bySku.rows[0].woo_product_id && Number(bySku.rows[0].woo_product_id) !== wooId) {
+      throw new Error("SKU is already linked to another Electrox product");
+    }
     try {
       const { rows } = await pool.query(
         `UPDATE products SET
@@ -306,7 +309,7 @@ async function syncToDatabase(wooProduct) {
       );
       return rows[0];
     } catch (e) {
-      console.warn("[WooCommerce Webhook] update by sku:", e.message);
+      throw e;
     }
   }
 
@@ -362,6 +365,29 @@ exports.handleWooCommerceProductWebhook = async (req, res) => {
     }
   } catch (e) {
     console.warn("[WooCommerce Webhook] Signature check error:", e.message);
+  }
+
+  // The legacy endpoint imports Electrox only. Never interpret VoltBank IDs as Electrox IDs.
+  function host(value) {
+    try { return new URL(value).hostname.toLowerCase().replace(/^www\./, ""); } catch { return ""; }
+  }
+  const source = host(req.headers["x-wc-webhook-source"]);
+  const primaryHost = host(process.env.WC_STORE_URL || "https://electrox.pk");
+  const vbHost = host(process.env.VB_STORE_URL || process.env.VOLTBANK_STORE_URL || "https://voltbank.pk");
+  if (source && (source === vbHost || source !== primaryHost)) {
+    return res.status(200).json({ success: true, message: "Non-Electrox webhook ignored" });
+  }
+
+  // A delayed website callback must not roll back an inventory SKU rename.
+  if (!topic.includes("deleted") && !topic.includes("trashed") && body.id) {
+    try {
+      const { rows } = await pool.query("SELECT sku FROM products WHERE woo_product_id = $1", [body.id]);
+      if (rows.length && String(body.sku || "").trim() !== String(rows[0].sku)) {
+        return res.status(200).json({ success: true, message: "Inventory SKU authoritative; stale website event ignored" });
+      }
+    } catch (err) {
+      return res.status(500).json({ success: false, error: "Unable to check inventory product link" });
+    }
   }
 
   if (topic.includes("deleted") || topic.includes("trashed")) {
@@ -489,3 +515,4 @@ exports.webhookPing = async (req, res) => {
     time: new Date().toISOString(),
   });
 };
+
