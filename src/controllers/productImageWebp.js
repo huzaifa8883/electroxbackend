@@ -36,7 +36,12 @@ function detectFormat(bytes) {
 
 function encodeWebp(bytes, format) {
   // ImageMagick 6: convert; ImageMagick 7: magick (or its convert alias).
-  const executable = process.env.IMAGE_MAGICK_BIN || 'convert';
+  const candidates = [...new Set([
+    process.env.IMAGE_MAGICK_BIN,
+    '/usr/bin/magick', '/usr/bin/convert',
+    '/usr/local/bin/magick', '/usr/local/bin/convert',
+    'magick', 'convert',
+  ].filter(Boolean))];
   const args = [
     '-limit', 'thread', '2', '-limit', 'memory', '128MiB',
     '-limit', 'map', '256MiB', '-limit', 'disk', '256MiB',
@@ -46,22 +51,38 @@ function encodeWebp(bytes, format) {
     '-resize', '1800x1800>', '-strip', '-quality', '85',
     '-define', 'webp:method=4', 'webp:-',
   ];
-  return new Promise((resolve, reject) => {
-    const child = execFile(executable, args, {
-      encoding: 'buffer', maxBuffer: MAX_OUTPUT, timeout: 35000, windowsHide: true,
-    }, (err, stdout) => {
-      if (err) {
-        if (err.code === 'ENOENT' || err.code === 'EACCES') {
-          return reject(imageError('Image converter unavailable. Contact the server administrator.', 503));
+  function run(executable) {
+    return new Promise((resolve, reject) => {
+      const child = execFile(executable, args, {
+        encoding: 'buffer', maxBuffer: MAX_OUTPUT, timeout: 35000, windowsHide: true,
+      }, (err, stdout, stderr) => {
+        if (err) {
+          console.error('[ProductImage] Converter failed:', executable, err.code,
+            String(stderr || err.message).slice(0, 1000));
+          return reject(err);
         }
-        return reject(imageError('Unable to convert this image. It may be damaged, too large, or unsupported by the server. Try JPG or PNG.'));
+        if (detectFormat(stdout) !== 'WEBP') return reject(imageError('WebP conversion failed.', 500));
+        resolve(stdout);
+      });
+      if (child.stdin) {
+        child.stdin.on('error', () => {});
+        child.stdin.end(bytes);
       }
-      if (detectFormat(stdout) !== 'WEBP') return reject(imageError('WebP conversion failed.', 500));
-      resolve(stdout);
     });
-    child.stdin.on('error', () => {}); // A decoder can close stdin on invalid input.
-    child.stdin.end(bytes);
-  });
+  }
+  return (async () => {
+    for (const executable of candidates) {
+      try {
+        return await run(executable);
+      } catch (err) {
+        if (err.code === 'ENOENT' || err.code === 'EACCES' || err.code === 'ENOTDIR') continue;
+        if (err.status) throw err;
+        throw imageError('Unable to convert this image. It may be damaged, too large, or unsupported by the server. Try JPG or PNG.');
+      }
+    }
+    console.error('[ProductImage] No executable ImageMagick found. Checked:', candidates);
+    throw imageError('Image converter unavailable. Contact the server administrator.', 503);
+  })();
 }
 
 async function saveProductImage(bytes) {
