@@ -1,4 +1,5 @@
 const pool = require("../config/db");
+const { saveProductImage } = require("./productImageWebp");
 
 // Optional: inventory → website sync (do not crash app if file missing)
 let syncProductToWoo = async () => null;
@@ -21,7 +22,14 @@ try {
 // POST /api/products/upload-image — multipart/form-data field "image"
 exports.uploadImage = async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No image file uploaded" });
-  res.status(201).json({ url: `/uploads/products/${req.file.filename}` });
+  try {
+    const filename = await saveProductImage(req.file.buffer);
+    return res.status(201).json({ url: `/uploads/products/${filename}` });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error("[ProductImage] Save failed:", err);
+    return res.status(500).json({ error: "Unable to save product image" });
+  }
 };
 
 // GET /api/products?search=&category=&box_id=&low_stock=true
@@ -572,4 +580,3 @@ exports.deleteProduct = async (req, res) => {
     client.release();
   }
 };
-
