@@ -13,7 +13,14 @@ function canUploadImage(req, res, next) {
   return res.status(403).json({ error: "You don't have permission to upload product images" });
 }
 
-router.post("/upload-image", canUploadImage, upload.single("image"), c.uploadImage);
+const receiveImage = upload.single("image");
+router.post("/upload-image", canUploadImage, (req, res, next) => {
+  receiveImage(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === "LIMIT_FILE_SIZE") return res.status(413).json({ error: "Image must be 15 MB or smaller." });
+    return res.status(400).json({ error: "Invalid image upload. Select one image at a time." });
+  });
+}, c.uploadImage);
 
 router.get("/", requirePermission("products", "view"), c.getProducts);
 router.get("/:id", requirePermission("products", "view"), c.getProductById);
