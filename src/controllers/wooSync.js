@@ -1,7 +1,6 @@
-
 /**
  * Push inventory product → WooCommerce (Electrox + optional VoltBank).
- * On image upload errors: retry product create/update WITHOUT images.
+ * On image upload errors: retain product sync and report partial failure.
  */
 const axios = require("axios");
 const pool = require("../config/db");
@@ -160,36 +159,38 @@ function samePrice(a, b) {
 }
 
 async function buildPayload(client, product, { includeImages = true } = {}) {
-  const publicBase = (process.env.PUBLIC_API_URL || process.env.WEBSITE_URL || "").replace(
-    /\/$/,
-    ""
-  );
+  // Inventory uploads are served by the backend, not the WooCommerce store.
+  const configuredBase = String(process.env.PUBLIC_API_URL || "https://electroxbackend.work.gd").trim();
+  const publicBase = configuredBase.replace(/\/+$/, "").replace(/\/api$/i, "");
   const boxNumber = await getBoxNumber(product.box_id);
 
-  const rawImages = Array.isArray(product.images)
-    ? product.images
-    : product.image_url
-    ? [product.image_url]
-    : [];
+  let rawImages = product.images;
+  if (typeof rawImages === "string") {
+    try { rawImages = JSON.parse(rawImages); }
+    catch { rawImages = rawImages.split(","); }
+  }
+  if (!Array.isArray(rawImages)) rawImages = [];
   const all = rawImages.map((x) => (typeof x === "string" ? x : x?.src || x?.url)).filter(Boolean);
+  if (product.image_url && !all.includes(product.image_url)) all.unshift(product.image_url);
 
   function toAbsoluteImageUrl(src) {
-    let url = String(src || "").trim();
+    const url = String(src || "").trim();
     if (!url) return null;
     if (/^https?:\/\//i.test(url)) return url;
     if (url.startsWith("//")) return "https:" + url;
-    if (!url.startsWith("/")) url = "/" + url;
-    return publicBase ? publicBase + url : null;
+    const localPath = url.startsWith("/") ? url : "/" + url;
+    if (!localPath.startsWith("/uploads/")) return null;
+    return publicBase + localPath;
   }
 
   const images = [];
   if (includeImages) {
-    for (const src of all.slice(0, 7)) {
+    for (const src of [...new Set(all)].slice(0, 7)) {
       const url = toAbsoluteImageUrl(src);
       if (url && isAllowedImageUrl(url)) {
         images.push({ src: url });
-      } else if (url) {
-        console.warn(`[WooSync] skip invalid image type: ${url}`);
+      } else {
+        console.warn(`[WooSync] SKU ${product.sku}: invalid image URL: ${String(src).slice(0, 200)}`);
       }
     }
   }
@@ -244,7 +245,9 @@ function isImageUploadError(err) {
     code === "woocommerce_product_image_upload_error" ||
     msg.includes("invalid image") ||
     msg.includes("not allowed to upload") ||
-    msg.includes("file type")
+    msg.includes("file type") ||
+    msg.includes("error getting remote image") ||
+    msg.includes("error uploading image")
   );
 }
 
@@ -349,15 +352,30 @@ async function syncToClient(client, product, label, allowCreate) {
     ? client.put(`/products/${remote.id}`, payload)
     : client.post("/products", payload);
   let result;
+  let imageFailure = null;
+  const expectedImages = payload.images?.length || 0;
+  if (expectedImages) {
+    console.log(`[WooSync:${label}] SKU ${product.sku}: sending ${expectedImages} image(s)`, payload.images.map(x => x.src));
+  } else if (product.image_url || (Array.isArray(product.images) && product.images.length)) {
+    imageFailure = "No valid public image URL could be built";
+    console.error(`[WooSync:${label}] SKU ${product.sku}: ${imageFailure}`);
+  }
   try {
     ({ data: result } = await write());
   } catch (err) {
     if (!isImageUploadError(err) || !payload.images?.length) throw err;
+    imageFailure = err.response?.data?.message || err.message;
+    console.error(`[WooSync:${label}] SKU ${product.sku}: WooCommerce image rejected: ${imageFailure}`);
+    // Preserve the stock/price/SKU sync; do not clear any existing remote images.
     delete payload.images;
     ({ data: result } = await write());
   }
   if (!result?.id || String(result.sku) !== String(product.sku)) throw new Error("WooCommerce response did not confirm SKU");
   await saveLink(product, label, result.id);
+  if (!imageFailure && expectedImages && (!Array.isArray(result.images) || result.images.length < expectedImages)) {
+    imageFailure = `WooCommerce returned ${result.images?.length || 0} of ${expectedImages} requested images`;
+  }
+  if (imageFailure) throw new Error(`Product saved (Woo ID ${result.id}), but image sync incomplete: ${imageFailure}`);
   return result;
 }
 
