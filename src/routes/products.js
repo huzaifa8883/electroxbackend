@@ -23,6 +23,11 @@ router.post("/upload-image", canUploadImage, (req, res, next) => {
 }, c.uploadImage);
 
 router.get("/", requirePermission("products", "view"), c.getProducts);
+// Private, read-only original analysis snapshot; before the parameterized route.
+router.get("/demand-snapshot", requirePermission("products", "view"), (req, res, next) => {
+  res.set("Cache-Control", "private, no-store");
+  res.type("text/csv").sendFile(require("path").resolve(__dirname, "../../data/electrox_products.csv"), err => { if (err) next(err); });
+});
 router.get("/:id", requirePermission("products", "view"), c.getProductById);
 router.post("/", requirePermission("products", "create"), c.createProduct);
 router.put("/:id", requirePermission("products", "edit"), c.updateProduct);
