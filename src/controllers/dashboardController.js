@@ -9,7 +9,7 @@ exports.getStats = async (req, res) => {
       pool.query(`SELECT COUNT(*)::int AS count FROM products`),
       pool.query(`SELECT COUNT(*)::int AS count FROM products WHERE stock <= min_stock`),
       pool.query(`SELECT COALESCE(SUM(total),0)::numeric AS total, COUNT(*)::int AS count
-                  FROM sales WHERE date::date = CURRENT_DATE AND status = 'completed'`),
+                  FROM sales WHERE date >= CURRENT_DATE AND date < CURRENT_DATE + INTERVAL '1 day' AND status = 'completed'`),
       pool.query(`SELECT COALESCE(SUM(total),0)::numeric AS total, COALESCE(SUM(profit),0)::numeric AS profit
                   FROM sales WHERE status = 'completed' AND ($1::int = 0 OR date >= CURRENT_DATE - ($1::int - 1))`, [reportDays(req)]),
     ]);
@@ -54,11 +54,14 @@ exports.getTopSellers = async (req, res) => {
 // GET /api/dashboard/low-stock
 exports.getLowStock = async (req, res) => {
   try {
+    const summary = req.query.limit !== undefined;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 6, 1), 100);
     const { rows } = await pool.query(
-      `SELECT p.*, b.box_number FROM products p
+      `SELECT ${summary ? "p.id, p.name, p.sku, p.stock" : "p.*"}, b.box_number FROM products p
        LEFT JOIN boxes b ON b.id = p.box_id
        WHERE p.stock <= p.min_stock
-       ORDER BY p.stock ASC`
+       ORDER BY p.stock ASC, p.id ASC${summary ? " LIMIT $1" : ""}`,
+      summary ? [limit] : []
     );
     res.json(rows);
   } catch (err) {
@@ -115,4 +118,6 @@ exports.getInventoryValue = async (req, res) => {
     res.status(500).json({ error: "Failed to fetch inventory valuation" });
   }
 };
+
+
 
