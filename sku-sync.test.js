@@ -29,8 +29,8 @@ Module._load=function(name,parent,...rest) {
   if (name==='dotenv') return {config(){}};
   return oldLoad.call(this,name,parent,...rest);
 };
-const {syncProductToWoo}=require('../src/controllers/wooSync');
-const {makePlan,applyRow}=require('../src/scripts/reconcileWebsiteSkus');
+const {syncProductToWoo}=require('./src/controllers/wooSync');
+const {makePlan,applyRow}=require('./src/scripts/reconcileWebsiteSkus');
 Module._load=oldLoad;
 Object.assign(process.env,{WC_STORE_URL:'https://electrox.invalid',WC_CONSUMER_KEY:'test',WC_CONSUMER_SECRET:'test',VB_STORE_URL:'https://voltbank.invalid',VB_CONSUMER_KEY:'test',VB_CONSUMER_SECRET:'test'});
 function reset({linked=true,history=true}={}) {
