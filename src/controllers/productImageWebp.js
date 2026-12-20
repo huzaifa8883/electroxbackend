@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 
 const uploadDir = path.join(__dirname, '..', '..', 'uploads', 'products');
+const thumbnailDir = path.join(__dirname, '..', '..', 'uploads', 'product-thumbnails');
 const MAX_BYTES = 15 * 1024 * 1024;
 const MAX_OUTPUT = 20 * 1024 * 1024;
 let active = 0;
@@ -34,7 +35,7 @@ function detectFormat(bytes) {
   return null;
 }
 
-function encodeWebp(bytes, format) {
+function encodeWebp(bytes, format, thumbnail = false) {
   // ImageMagick 6: convert; ImageMagick 7: magick (or its convert alias).
   const candidates = [...new Set([
     process.env.IMAGE_MAGICK_BIN,
@@ -48,7 +49,7 @@ function encodeWebp(bytes, format) {
     '-limit', 'width', '16000', '-limit', 'height', '16000',
     '-limit', 'area', '64MP', '-limit', 'time', '30',
     `${format}:-[0]`, '-auto-orient', '-colorspace', 'sRGB',
-    '-resize', '1800x1800>', '-strip', '-quality', '85',
+    '-resize', thumbnail ? '480x480>' : '1800x1800>', '-strip', '-quality', thumbnail ? '78' : '85',
     '-define', 'webp:method=4', 'webp:-',
   ];
   function run(executable) {
@@ -85,6 +86,36 @@ function encodeWebp(bytes, format) {
   })();
 }
 
+// Files are derived, never replacements for the source photo.
+function validImageFilename(name) {
+  return typeof name === 'string' && name.length <= 240 &&
+    name !== '.' && !name.startsWith('.') && !/[\\/\x00-\x1f]/.test(name) &&
+    /\.(?:jpe?g|png|webp|gif|bmp|tiff?|ico|avif|heic|heif)$/i.test(name);
+}
+
+async function generateThumbnail(filename, bytes) {
+  if (!validImageFilename(filename)) throw new Error('Invalid image filename');
+  const original = path.join(uploadDir, filename);
+  const dest = path.join(thumbnailDir, filename + '.webp');
+  const stat = await fs.lstat(original);
+  if (!stat.isFile() || stat.size > MAX_BYTES) throw new Error('Source is not a supported regular file or exceeds 15 MB');
+  const existing = await fs.stat(dest).catch(() => null);
+  if (existing?.isFile() && existing.size > 0 && existing.mtimeMs >= stat.mtimeMs) return false;
+  const source = bytes || await fs.readFile(original);
+  const format = detectFormat(source);
+  if (!format) throw new Error('Unsupported image bytes');
+  const output = await encodeWebp(source, format, true);
+  await fs.mkdir(thumbnailDir, { recursive: true });
+  const temp = path.join(thumbnailDir, randomUUID() + '.tmp');
+  try {
+    await fs.writeFile(temp, output, { flag: 'wx' });
+    await fs.rename(temp, dest);
+  } finally {
+    await fs.unlink(temp).catch(() => {});
+  }
+  return true;
+}
+
 async function saveProductImage(bytes) {
   if (!Buffer.isBuffer(bytes) || !bytes.length) throw imageError('No image file uploaded.');
   if (bytes.length > MAX_BYTES) throw imageError('Image must be 15 MB or smaller.', 413);
@@ -98,10 +129,13 @@ async function saveProductImage(bytes) {
     await fs.mkdir(uploadDir, { recursive: true });
     // Only the fully converted WebP is persisted; the original stays in memory.
     await fs.writeFile(path.join(uploadDir, filename), webp, { flag: 'wx' });
+    // A failed thumbnail must never turn a successful original upload into a failure.
+    try { await generateThumbnail(filename, webp); }
+    catch (err) { console.warn('[ProductImage] Thumbnail unavailable:', err.message); }
     return filename;
   } finally {
     active--;
   }
 }
 
-module.exports = { saveProductImage, detectFormat, MAX_BYTES, uploadDir };
+module.exports = { saveProductImage, detectFormat, MAX_BYTES, uploadDir, thumbnailDir, validImageFilename, generateThumbnail, encodeWebp };
