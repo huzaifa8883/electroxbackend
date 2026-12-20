@@ -32,43 +32,22 @@ exports.uploadImage = async (req, res) => {
   }
 };
 
-// GET /api/products?search=&category=&box_id=&low_stock=true
+// GET /api/products — opt-in catalogue pagination / lightweight picker responses.
+const { buildProductListQuery } = require("./productListQuery");
+const { addCachedThumbnails } = require("./remoteProductThumbnails");
 exports.getProducts = async (req, res) => {
   try {
-    const { search, category, box_id, low_stock } = req.query;
-    const clauses = [];
-    const values = [];
-
-    if (search) {
-      values.push(`%${search}%`);
-      clauses.push(
-        `(p.name ILIKE $${values.length} OR p.sku ILIKE $${values.length} OR p.category ILIKE $${values.length} OR b.box_number ILIKE $${values.length})`
-      );
+    const q = buildProductListQuery(req.query);
+    if (!q.paged) {
+      const { rows } = await pool.query(q.sql, q.values);
+      return res.json(rows);
     }
-    if (category) {
-      values.push(category);
-      clauses.push(`p.category = $${values.length}`);
-    }
-    if (box_id) {
-      values.push(box_id);
-      clauses.push(`p.box_id = $${values.length}`);
-    }
-    if (low_stock === "true") {
-      clauses.push(`p.stock <= p.min_stock`);
-    }
-
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-
-    const { rows } = await pool.query(
-      `SELECT p.*, s.name AS supplier_name, b.box_number
-       FROM products p
-       LEFT JOIN suppliers s ON s.id = p.supplier_id
-       LEFT JOIN boxes b ON b.id = p.box_id
-       ${where}
-       ORDER BY p.created_at DESC`,
-      values
-    );
-    res.json(rows);
+    const [list, counts] = await Promise.all([
+      pool.query(q.sql, q.values),
+      pool.query(q.countSql, q.countValues),
+    ]);
+    const items = req.query.view === "catalog" ? await addCachedThumbnails(list.rows) : list.rows;
+    res.json({ items, total: counts.rows[0].total, page: q.page, limit: q.limit });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Failed to fetch products" });
